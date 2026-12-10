@@ -1,0 +1,20 @@
+# Python / build / packaging
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Pytest / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors / temporary files
+*.tmp
+*.temp
+*.swp
+*.swap
+*.bak
+*.log
