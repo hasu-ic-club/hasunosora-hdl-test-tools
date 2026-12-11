@@ -11,13 +11,14 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.1
-# VERSION DESCRIPTION: Dynamic host repository and bundled Verible rules resolution
+# RELEASE VERSION: 1.2
+# VERSION DESCRIPTION: Reuse shared FuseSoC CoreManager loader from hs_test.runners
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/08    First Edition
 # 1.1        O. Tsusaki    2026/12/10    Decouple host repo paths for standalone package
+# 1.2        O. Tsusaki    2026/12/11    Reuse build_core_manager from hs_test.runners
 #-------------------------------------------------------------------------
 # PURPOSE: FuseSoC-driven static lint runner for Slang, Verilator, and Verible
 #
@@ -25,20 +26,16 @@
 
 from __future__ import annotations
 
-import functools
 import shlex
 import shutil
 import subprocess
 from pathlib import Path
 
-from fusesoc.config import Config
-from fusesoc.coremanager import CoreManager
-from fusesoc.librarymanager import Library
 from fusesoc.vlnv import Vlnv
 
+from hs_test.runners import build_core_manager
 from hs_test.paths import (
     get_cores_root,
-    get_fusesoc_conf,
     get_repo_root,
     get_verible_rules_file,
 )
@@ -47,34 +44,8 @@ from hs_test.paths import (
 SUPPORTED_LINTERS: tuple[str, ...] = ("slang", "verilator", "verible")
 SV_SOURCE_SUFFIXES = frozenset({".sv", ".v"})
 HDL_FILE_TYPE_PREFIXES: tuple[str, ...] = ("systemVerilogSource", "verilogSource")
-FALLBACK_LIBRARY_NAME = "hasunosora"
 LINT_TARGET_NAME = "lint"
 TOPLEVEL_SEARCH_TARGETS: tuple[str, ...] = ("lint", "default")
-
-
-@functools.lru_cache(maxsize=8)
-def _get_core_manager(repo_root: Path, cores_root: Path) -> CoreManager:
-    cores_root_resolved = cores_root.resolve()
-    fusesoc_conf = get_fusesoc_conf(repo_root)
-    has_local_root = False
-    if fusesoc_conf.is_file():
-        cfg = Config(path=str(fusesoc_conf), create_if_missing=False)
-        cm = CoreManager(cfg)
-        for lib in cfg.libraries:
-            loc_path = Path(lib.location)
-            if not loc_path.is_absolute():
-                loc_path = (repo_root / loc_path).resolve()
-                lib = Library(lib.name, str(loc_path))
-            else:
-                loc_path = loc_path.resolve()
-            cm.add_library(lib, [])
-            if loc_path == cores_root_resolved:
-                has_local_root = True
-    else:
-        cm = CoreManager(Config())
-    if not has_local_root:
-        cm.add_library(Library(FALLBACK_LIBRARY_NAME, str(cores_root_resolved)), [])
-    return cm
 
 
 def discover_lint_cores(
@@ -87,7 +58,7 @@ def discover_lint_cores(
     resolved_cores = (
         get_cores_root(resolved_repo) if cores_root is None else cores_root.resolve()
     )
-    cm = _get_core_manager(resolved_repo, resolved_cores)
+    cm = build_core_manager(resolved_repo)
     return sorted(
         {
             f"{core.name.vendor}:{core.name.library}:{core.name.name}"
@@ -101,10 +72,9 @@ def discover_lint_cores(
 def _resolve_core_files(
     core: str,
     repo_root: Path,
-    cores_root: Path,
 ) -> tuple[list[Path], list[Path], list[Path], str | None]:
     """Resolve (src_files, own_files, incdirs, top_module) for a core via FuseSoC."""
-    cm = _get_core_manager(repo_root, cores_root)
+    cm = build_core_manager(repo_root)
     flags = {"target": LINT_TARGET_NAME}
 
     # CoreManager.get_depends returns cores in post-order (dependencies before target)
@@ -271,7 +241,6 @@ def lint_core(
     linter: str,
     *,
     repo_root: Path | None = None,
-    cores_root: Path | None = None,
 ) -> str | None:
     """Run ``linter`` ('slang', 'verilator', or 'verible') on ``core``.
 
@@ -279,12 +248,7 @@ def lint_core(
     is absent, returns ``None`` on pass, and raises ``AssertionError`` on failure.
     """
     resolved_repo = get_repo_root() if repo_root is None else repo_root.resolve()
-    resolved_cores = (
-        get_cores_root(resolved_repo) if cores_root is None else cores_root.resolve()
-    )
-    src_files, own_files, incdirs, top = _resolve_core_files(
-        core, resolved_repo, resolved_cores
-    )
+    src_files, own_files, incdirs, top = _resolve_core_files(core, resolved_repo)
 
     if linter == "verible":
         return _run_verible_lint(core, own_files, incdirs, resolved_repo)

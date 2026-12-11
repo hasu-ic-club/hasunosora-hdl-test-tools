@@ -55,7 +55,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--tool",
         default="verilator",
-        help="Simulator backend passed to FuseSoC/Edalize (default: verilator)",
+        help=(
+            "Simulator backend "
+            "(default: verilator; supported: verilator, xcelium, vcs, modelsim, questa)."
+        ),
     )
     group.addoption(
         "--waves",
@@ -69,7 +72,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         choices=ALL_WAVE_FORMATS,
         help=(
             "Waveform format override: auto (default), vcd/fst (verilator), "
-            "ida/shm (xcelium), fsdb/vpd (vcs). Implies --waves when not 'auto'."
+            "ida/shm (xcelium), fsdb/vpd (vcs), wlf (modelsim/questa). "
+            "Implies --waves when not 'auto'."
         ),
     )
     group.addoption(

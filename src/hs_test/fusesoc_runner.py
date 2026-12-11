@@ -11,13 +11,14 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.1
-# VERSION DESCRIPTION: Dynamic host repository and bundled wave-script resolution
+# RELEASE VERSION: 1.2
+# VERSION DESCRIPTION: Route VHDL and ModelSim/Questa via hs_test.runners
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/08    First Edition
 # 1.1        O. Tsusaki    2026/12/10    Decouple host repo paths for standalone package
+# 1.2        O. Tsusaki    2026/12/11    Route VHDL and ModelSim/Questa via hs_test.runners
 #-------------------------------------------------------------------------
 # PURPOSE: Multi-simulator FuseSoC / Edalize / Cocotb simulation runner
 #
@@ -25,7 +26,6 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import os
 import re
@@ -41,10 +41,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from hs_test.runners import needs_runner, resolve_sim_target, run_sim
+from hs_test.runners.common import resolve_venv_tool, venv_bin_dir
+from hs_test.runners.xcelium import xrun_supports_option
 from hs_test.paths import (
     ENV_REPO_ROOT,
     get_build_root,
-    get_cores_root,
     get_fusesoc_conf,
     get_repo_root,
     get_wave_script_path,
@@ -58,8 +60,10 @@ SUPPORTED_WAVE_FORMATS: dict[str, tuple[str, ...]] = {
     "verilator": ("vcd", "fst"),
     "xcelium": ("ida", "shm"),
     "vcs": ("fsdb", "vpd"),
+    "modelsim": ("wlf",),
+    "questa": ("wlf",),
 }
-ALL_WAVE_FORMATS: tuple[str, ...] = ("auto", "vcd", "fst", "ida", "shm", "fsdb", "vpd")
+ALL_WAVE_FORMATS: tuple[str, ...] = ("auto", "vcd", "fst", "ida", "shm", "fsdb", "vpd", "wlf")
 
 # Build directory naming and error-reporting limits
 MAX_PARAM_SIG_LEN = 64
@@ -105,6 +109,8 @@ def resolve_wave_format(
         if tool == "vcs":
             has_verdi = cur_env.get("VERDI_HOME") or cur_env.get("NOVAS_HOME")
             return "fsdb" if has_verdi else "vpd"
+        if tool in ("modelsim", "questa"):
+            return "wlf"
 
     if fmt not in supported:
         allowed = ", ".join(supported)
@@ -114,18 +120,8 @@ def resolve_wave_format(
     return fmt
 
 
-def _venv_bin_dir() -> Path:
-    # Avoid Path.resolve() because venv python binaries are symlinks to the base interpreter
-    return Path(sys.executable).parent
-
-
-def _resolve_venv_tool(name: str) -> str | None:
-    """Locate a CLI tool in the active Python environment first, then on PATH."""
-    return shutil.which(name, path=str(_venv_bin_dir())) or shutil.which(name)
-
-
 def _get_cocotb_config(flag: str) -> str | None:
-    cocotb_cfg = _resolve_venv_tool("cocotb-config")
+    cocotb_cfg = resolve_venv_tool("cocotb-config")
     if cocotb_cfg is None:
         return None
 
@@ -139,19 +135,6 @@ def _get_cocotb_config(flag: str) -> str | None:
         return None
     value = proc.stdout.strip()
     return value or None
-
-
-@functools.lru_cache(maxsize=4)
-def _xrun_supports_define_redefinition(real_xrun: str) -> bool:
-    """Probe whether the installed xrun accepts -enable_cmdline_define_redefinition."""
-    proc = subprocess.run(
-        [real_xrun, "-helpargs", "enable_cmdline_define_redefinition"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    combined = (proc.stdout + proc.stderr).lower()
-    return "unknown" not in combined and proc.returncode == 0
 
 
 def _write_wrapper(
@@ -306,7 +289,7 @@ def _build_env(
 
     # Prepend the active virtualenv bin directory and align VIRTUAL_ENV so Edalize
     # and Cocotb's embedded Python always resolve the same interpreter/environment.
-    path_entries: list[str] = [str(_venv_bin_dir())]
+    path_entries: list[str] = [str(venv_bin_dir())]
     if sys.prefix != sys.base_prefix:
         env["VIRTUAL_ENV"] = sys.prefix
     else:
@@ -332,7 +315,9 @@ def _build_env(
 
         # Resolve the real xrun before modifying PATH so the wrapper never execs itself
         real_xrun = shutil.which("xrun", path=raw_path)
-        strip_redef = bool(real_xrun and not _xrun_supports_define_redefinition(real_xrun))
+        strip_redef = bool(
+            real_xrun and not xrun_supports_option(real_xrun, "enable_cmdline_define_redefinition")
+        )
 
         if real_xrun and (strip_redef or wave_format is not None):
             wrapper_dir = _ensure_xrun_wrapper(wrapper_root, real_xrun)
@@ -458,9 +443,8 @@ def run_fusesoc_sim(
     base_build_root = get_build_root(resolved_repo)
     wrapper_root = base_build_root / TOOL_WRAPPER_SUBDIR
     fusesoc_conf = get_fusesoc_conf(resolved_repo)
-    cores_root = get_cores_root(resolved_repo)
 
-    fusesoc_bin = _resolve_venv_tool("fusesoc") or str(_venv_bin_dir() / "fusesoc")
+    fusesoc_bin = resolve_venv_tool("fusesoc") or str(venv_bin_dir() / "fusesoc")
     active_wave_fmt = resolve_wave_format(tool, wave_format, waves=waves)
     build_root = _derive_build_root(
         base_build_root, core, target, tool, params, wave_format=active_wave_fmt
@@ -471,52 +455,76 @@ def run_fusesoc_sim(
         for old_xml in build_root.rglob("results.xml"):
             old_xml.unlink(missing_ok=True)
 
-    # Assemble FuseSoC command line.
-    # Use fusesoc.conf when present so external library dependencies resolve;
-    # for Edalize Flow API targets, --tool must follow the core VLNV to override
-    # flow_options.tool; --flag=tool_<tool> activates conditional filesets.
-    config_arg = (
-        f"--config={fusesoc_conf}" if fusesoc_conf.is_file() else f"--cores-root={cores_root}"
-    )
-    cmd: list[str] = [
-        fusesoc_bin,
-        config_arg,
-        "run",
-        f"--target={target}",
-        f"--flag=tool_{tool}",
-        f"--build-root={build_root}",
+    target_info = resolve_sim_target(
         core,
-        f"--tool={tool}",
-    ]
-    for key, val in sorted(params.items()):
-        cmd.append(f"--{key}={val}")
+        target=target,
+        tool=tool,
+        params=params,
+        repo_root=resolved_repo,
+    )
 
-    # Pass runtime-only waveform triggers via --run_options; compile/elaboration
-    # flags are appended via tool wrappers so .core flow_options are never overwritten.
-    if active_wave_fmt is not None:
-        if tool == "verilator":
-            cmd.append("--run_options=--trace")
-        elif tool == "vcs":
-            tcl_name = "vcs_fsdb.tcl" if active_wave_fmt == "fsdb" else "vcs_vpd.tcl"
-            tcl_quoted = shlex.quote(str(get_wave_script_path(tcl_name, resolved_repo)))
-            cmd.append(f"--run_options=-ucli -do {tcl_quoted}")
-
-    # Execute simulation
-    proc = subprocess.run(
-        cmd,
-        cwd=resolved_repo,
-        env=_build_env(
-            tool,
-            repo_root=resolved_repo,
-            wrapper_root=wrapper_root,
+    if needs_runner(target_info, tool):
+        # Use a custom runner for VHDL, mixed-language cores, or toolchains
+        # not supported by Edalize Flow API.
+        run_res = run_sim(
+            target_info,
+            tool=tool,
+            build_root=build_root,
+            wave_format=active_wave_fmt,
             tb_dir=tb_dir,
             extra_env=extra_env,
-            wave_format=active_wave_fmt,
-        ),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+            repo_root=resolved_repo,
+        )
+        cmd_display = run_res.command_display
+        returncode = run_res.returncode
+        stdout = run_res.stdout
+        stderr = run_res.stderr
+    else:
+        # Otherwise, use the standard Edalize flow.
+        # Keep --tool after the core VLNV so it overrides flow_options.tool.
+        cmd: list[str] = [
+            fusesoc_bin,
+            f"--config={fusesoc_conf}",
+            "run",
+            f"--target={target}",
+            f"--flag=tool_{tool}",
+            f"--build-root={build_root}",
+            core,
+            f"--tool={tool}",
+        ]
+        for key, val in sorted(params.items()):
+            cmd.append(f"--{key}={val}")
+
+        # Pass runtime-only waveform triggers via --run_options; compile/elaboration
+        # flags are appended via tool wrappers so .core flow_options are never overwritten.
+        if active_wave_fmt is not None:
+            if tool == "verilator":
+                cmd.append("--run_options=--trace")
+            elif tool == "vcs":
+                tcl_name = "vcs_fsdb.tcl" if active_wave_fmt == "fsdb" else "vcs_vpd.tcl"
+                tcl_quoted = shlex.quote(str(get_wave_script_path(tcl_name, resolved_repo)))
+                cmd.append(f"--run_options=-ucli -do {tcl_quoted}")
+
+        # Execute simulation
+        proc = subprocess.run(
+            cmd,
+            cwd=resolved_repo,
+            env=_build_env(
+                tool,
+                repo_root=resolved_repo,
+                wrapper_root=wrapper_root,
+                tb_dir=tb_dir,
+                extra_env=extra_env,
+                wave_format=active_wave_fmt,
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        cmd_display = shlex.join(cmd)
+        returncode = proc.returncode
+        stdout = proc.stdout
+        stderr = proc.stderr
 
     # Collect and verify Cocotb test results.
     # Require >= 1 passing test and 0 failures because some simulators exit 0
@@ -526,16 +534,16 @@ def run_fusesoc_sim(
         _parse_cocotb_results(xml_path) if xml_path is not None else (0, [])
     )
 
-    if proc.returncode != 0 or passed_tests <= 0 or failed_tests:
+    if returncode != 0 or passed_tests <= 0 or failed_tests:
         lines = [
             f"FuseSoC simulation failed for {core} (target={target}, tool={tool})",
-            f"Command: {shlex.join(cmd)}",
-            f"Return code: {proc.returncode}",
+            f"Command: {cmd_display}",
+            f"Return code: {returncode}",
             f"results.xml: {xml_path}",
             f"Passed: {passed_tests}, Failed: {failed_tests}",
         ]
-        if proc.stdout:
-            lines.append("--- STDOUT (tail) ---\n" + proc.stdout[-ERROR_LOG_TAIL_CHARS:])
-        if proc.stderr:
-            lines.append("--- STDERR (tail) ---\n" + proc.stderr[-ERROR_LOG_TAIL_CHARS:])
+        if stdout:
+            lines.append("--- STDOUT (tail) ---\n" + stdout[-ERROR_LOG_TAIL_CHARS:])
+        if stderr:
+            lines.append("--- STDERR (tail) ---\n" + stderr[-ERROR_LOG_TAIL_CHARS:])
         raise AssertionError("\n".join(lines))
