@@ -11,7 +11,7 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.2
+# RELEASE VERSION: 1.2.1
 # VERSION DESCRIPTION: Route VHDL and ModelSim/Questa via hs_test.runners
 #-------------------------------------------------------------------------
 # RELEASES:
@@ -19,6 +19,9 @@
 # 1.0        O. Tsusaki    2026/12/08    First Edition
 # 1.1        O. Tsusaki    2026/12/10    Decouple host repo paths for standalone package
 # 1.2        O. Tsusaki    2026/12/11    Route VHDL and ModelSim/Questa via hs_test.runners
+# 1.2.1      O. Tsusaki    2026/12/11    Add lagecy (non-Cocotb) simulation result support
+#                                        Add pass_pattern/fail_pattern for simulators
+#                                        who doesn't return non-0 value when failed
 #-------------------------------------------------------------------------
 # PURPOSE: Multi-simulator FuseSoC / Edalize / Cocotb simulation runner
 #
@@ -526,24 +529,47 @@ def run_fusesoc_sim(
         stdout = proc.stdout
         stderr = proc.stderr
 
-    # Collect and verify Cocotb test results.
-    # Require >= 1 passing test and 0 failures because some simulators exit 0
-    # even when Cocotb assertions fail or no tests run.
-    xml_path = _find_results_xml(build_root) if build_root.exists() else None
-    passed_tests, failed_tests = (
-        _parse_cocotb_results(xml_path) if xml_path is not None else (0, [])
-    )
+    if target_info.cocotb_module:
+        # Collect and verify Cocotb test results.
+        # Require >= 1 passing test and 0 failures because some simulators exit 0
+        # even when Cocotb assertions fail or no tests run.
+        xml_path = _find_results_xml(build_root) if build_root.exists() else None
+        passed_tests, failed_tests = (
+            _parse_cocotb_results(xml_path) if xml_path is not None else (0, [])
+        )
+        if returncode != 0 or passed_tests <= 0 or failed_tests:
+            lines = [
+                f"FuseSoC simulation failed for {core} (target={target}, tool={tool})",
+                f"Command: {cmd_display}",
+                f"Return code: {returncode}",
+                f"results.xml: {xml_path}",
+                f"Passed: {passed_tests}, Failed: {failed_tests}",
+            ]
+            if stdout:
+                lines.append("--- STDOUT (tail) ---\n" + stdout[-ERROR_LOG_TAIL_CHARS:])
+            if stderr:
+                lines.append("--- STDERR (tail) ---\n" + stderr[-ERROR_LOG_TAIL_CHARS:])
+            raise AssertionError("\n".join(lines))
+    else:
+        combined_output = f"{stdout}\n{stderr}"
+        pass_pattern = target_info.flow_options.get("pass_pattern")
+        fail_pattern = target_info.flow_options.get("fail_pattern")
+        pattern_errors: list[str] = []
+        if pass_pattern and not re.search(str(pass_pattern), combined_output):
+            pattern_errors.append(f"pass_pattern not matched: {pass_pattern!r}")
+        if fail_pattern and re.search(str(fail_pattern), combined_output):
+            pattern_errors.append(f"fail_pattern matched: {fail_pattern!r}")
 
-    if returncode != 0 or passed_tests <= 0 or failed_tests:
-        lines = [
-            f"FuseSoC simulation failed for {core} (target={target}, tool={tool})",
-            f"Command: {cmd_display}",
-            f"Return code: {returncode}",
-            f"results.xml: {xml_path}",
-            f"Passed: {passed_tests}, Failed: {failed_tests}",
-        ]
-        if stdout:
-            lines.append("--- STDOUT (tail) ---\n" + stdout[-ERROR_LOG_TAIL_CHARS:])
-        if stderr:
-            lines.append("--- STDERR (tail) ---\n" + stderr[-ERROR_LOG_TAIL_CHARS:])
-        raise AssertionError("\n".join(lines))
+        if returncode != 0 or pattern_errors:
+            lines = [
+                f"FuseSoC simulation failed for {core} (target={target}, tool={tool})",
+                f"Command: {cmd_display}",
+                f"Return code: {returncode}",
+            ]
+            if pattern_errors:
+                lines.append(f"Checks failed: {'; '.join(pattern_errors)}")
+            if stdout:
+                lines.append("--- STDOUT (tail) ---\n" + stdout[-ERROR_LOG_TAIL_CHARS:])
+            if stderr:
+                lines.append("--- STDERR (tail) ---\n" + stderr[-ERROR_LOG_TAIL_CHARS:])
+            raise AssertionError("\n".join(lines))
