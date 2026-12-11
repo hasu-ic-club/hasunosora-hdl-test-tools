@@ -11,12 +11,13 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.0
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 1.1
+# VERSION DESCRIPTION: Normalize paths to forward slashes for Windows ModelSim / Tcl
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/11    First Edition
+# 1.1        O. Tsusaki    2026/12/11    Convert backslash paths to POSIX slashes for Tcl/ModelSim
 #-------------------------------------------------------------------------
 # PURPOSE: Siemens ModelSim / Questa runner supporting SystemVerilog,
 #          VHDL, and mixed-language
@@ -37,6 +38,11 @@ from hs_test.runners.common import (
     get_cocotb_lib_path,
     normalize_option_list,
 )
+
+
+def _as_tcl_path(path: Path | str) -> str:
+    """Convert filesystem paths to forward slashes so ModelSim / Tcl never treats '\\' as an escape."""
+    return str(path).replace("\\", "/")
 
 
 def _vhdl_std_flag(file_type: str) -> list[str]:
@@ -84,7 +90,7 @@ def build_plan(
         if key != prev_key:
             groups.append((key, []))
             prev_key = key
-        groups[-1][1].append(str(src.path))
+        groups[-1][1].append(_as_tcl_path(src.path))
 
     for (compiler, file_type, lib, defines), paths in groups:
         if compiler == "vcom":
@@ -103,7 +109,7 @@ def build_plan(
                 cmd.append("-sv")
             cmd.extend(["-work", lib])
             for inc in target_info.incdirs:
-                cmd.append(f"+incdir+{inc}")
+                cmd.append(f"+incdir+{_as_tcl_path(inc)}")
             for k, v in defines:
                 cmd.append(f"+define+{k}={format_scalar(v)}")
             cmd.extend(vlog_opts)
@@ -121,26 +127,26 @@ def build_plan(
     if target_info.cocotb_module:
         if target_info.toplevel_lang == "vhdl":
             if gpi_if == "vhpi":
-                resolved_vhpi = get_cocotb_lib_path("vhpi", "questa")
+                resolved_vhpi = _as_tcl_path(get_cocotb_lib_path("vhpi", "questa"))
                 vsim_cmd.append("-voptargs=-access=rw+/.")
                 vsim_cmd.extend(
                     ["-foreign", f"vhpi_startup_routines_bootstrap {resolved_vhpi}"]
                 )
             else:
-                resolved_fli = get_cocotb_lib_path("fli", "questa")
+                resolved_fli = _as_tcl_path(get_cocotb_lib_path("fli", "questa"))
                 vsim_cmd.extend(["-foreign", f"cocotb_init {resolved_fli}"])
             if target_info.has_verilog:
-                resolved_vpi = get_cocotb_lib_path("vpi", "questa")
+                resolved_vpi = _as_tcl_path(get_cocotb_lib_path("vpi", "questa"))
                 env_updates["GPI_EXTRA"] = f"{resolved_vpi}:cocotbvpi_entry_point"
         else:
-            resolved_vpi = get_cocotb_lib_path("vpi", "questa")
+            resolved_vpi = _as_tcl_path(get_cocotb_lib_path("vpi", "questa"))
             vsim_cmd.extend(["-pli", resolved_vpi])
             if target_info.has_vhdl:
                 if gpi_if == "vhpi":
-                    resolved_vhpi = get_cocotb_lib_path("vhpi", "questa")
+                    resolved_vhpi = _as_tcl_path(get_cocotb_lib_path("vhpi", "questa"))
                     env_updates["GPI_EXTRA"] = f"{resolved_vhpi}:cocotbvhpi_entry_point"
                 else:
-                    resolved_fli = get_cocotb_lib_path("fli", "questa")
+                    resolved_fli = _as_tcl_path(get_cocotb_lib_path("fli", "questa"))
                     env_updates["GPI_EXTRA"] = f"{resolved_fli}:cocotbfli_entry_point"
 
     if wave_format == "wlf":
@@ -157,8 +163,8 @@ def build_plan(
     vsim_cmd.append(f"{target_info.toplevel_library}.{target_info.toplevel}")
 
     if wave_format == "wlf":
-        wave_tcl = get_wave_script_path("modelsim_wlf.tcl", repo_root)
-        vsim_cmd.extend(["-do", f"do {wave_tcl}"])
+        wave_tcl = _as_tcl_path(get_wave_script_path("modelsim_wlf.tcl", repo_root))
+        vsim_cmd.extend(["-do", f"do {{{wave_tcl}}}"])
     else:
         vsim_cmd.extend(["-do", "run -all; quit"])
 

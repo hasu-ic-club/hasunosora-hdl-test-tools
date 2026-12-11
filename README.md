@@ -2,6 +2,14 @@
 
 This repository is an automated HDL verification framework based on PyTest. It integrate Cocotb and FuseSoC/Edalize to test IP cores by one-command.
 
+## Update in Dec 11, 2026, v0.2.2
+Fix ModelSim script error on Windows by add convert backslash paths to POSIX slashes for Tcl/ModelSim.
+
+## Update in Dec 11, 2026, v0.2.1
+Add lagecy (non-Cocotb) simulation result support.
+
+Add pass_pattern/fail_pattern for simulators who doesn't return non-0 value when failed.
+
 ## Update in Dec 11, 2026, v0.2.0
 Add custom simulator runners for VHDL and mixed-language projects, as well as a standalone runner for ModelSim/QuestaSim since the Edalize Flow API does not support it yet.
 
